@@ -121,7 +121,9 @@ def test_agent_run(span_exporter, instrument_with_content):
 
 
 @pytest.mark.vcr()
-def test_agent_run_nonstream(span_exporter, instrument_with_content):
+def test_agent_run_nonstream(
+    span_exporter, metric_reader, instrument_with_content
+):
     """run_nonstream() calls run() internally; exactly one invoke_agent span."""
     bot = Assistant(
         llm={"model": "qwen-max", "model_type": "qwen_dashscope"},
@@ -136,6 +138,12 @@ def test_agent_run_nonstream(span_exporter, instrument_with_content):
         span_exporter, "invoke_agent NonStreamAssistant"
     )
     assert len(agent_spans) == 1
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"NonStreamAssistant": (1, 1)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"NonStreamAssistant": (1, 0)}
 
 
 @pytest.mark.vcr()
@@ -1103,3 +1111,51 @@ def test_agent_call_count_metrics_omitted_for_delegation_only_article_agent(
     # ContinueWriting is unnamed, so its counts are keyed without gen_ai.agent.name.
     assert inference_pts == {"": (1, 1)}
     assert tool_pts == {"": (1, 0)}
+
+
+def test_agent_call_count_metrics_ignores_tool_owned_llm(
+    metric_reader, instrument_no_content
+):
+    """Calls on a tool's own BaseChatModel are not attributed to the parent agent."""
+    tool_llm = _ScriptedChatModel()
+
+    @register_tool("helper_model_tool", allow_overwrite=True)
+    class _HelperModelTool(BaseTool):
+        description = "Calls its own BaseChatModel instance"
+        parameters = []
+
+        def call(self, params, **kwargs):
+            list(tool_llm.chat(messages=[Message(role="user", content="aux")]))
+            return "helper ok"
+
+    parent_calls = 0
+
+    def parent_handler(_messages):
+        nonlocal parent_calls
+        parent_calls += 1
+        if parent_calls == 1:
+            return iter(
+                [
+                    [
+                        Message(
+                            role="assistant",
+                            content='<tool_call>\n{"name": "helper_model_tool", "arguments": {}}\n</tool_call>',
+                        )
+                    ]
+                ]
+            )
+        return iter([[Message(role="assistant", content="done")]])
+
+    bot = Assistant(
+        llm=_ScriptedChatModel(handler=parent_handler),
+        name="ToolOwnLlmAgent",
+        function_list=["helper_model_tool"],
+    )
+    list(bot.run([{"role": "user", "content": "go"}]))
+
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.inference_calls"
+    ) == {"ToolOwnLlmAgent": (1, 2)}
+    assert _agent_metric_points(
+        metric_reader, "gen_ai.invoke_agent.tool_calls"
+    ) == {"ToolOwnLlmAgent": (1, 1)}
